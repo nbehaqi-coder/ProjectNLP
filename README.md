@@ -1,7 +1,5 @@
-# MedQuAD RAG — Versi Ringkas
-
-Versi praktis dari `medquad-rag-local`: **2 file Python, 235 baris** (versi
-lengkap 1.172 baris). Fitur tetap sama: retrieval hybrid, jawaban LLM, sumber
+# MedQuAD RAG 
+Fitur : retrieval hybrid, jawaban LLM, sumber
 yang bisa dibuka, dan fallback tanpa API key.
 
 ```
