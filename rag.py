@@ -1,11 +1,4 @@
-"""
-rag.py — inti RAG versi ringkas (index -> retrieval -> LLM).
-
-Cara pakai:
-    python rag.py --build                  # bangun index (sekali, ±3 menit)
-    python rag.py "apa penyebab glaukoma?" # uji di terminal
-"""
-
+import json
 import os
 import re
 from functools import lru_cache
@@ -21,7 +14,8 @@ load_dotenv(BASE / ".env")
 DATA = Path(os.getenv("MEDQUAD_DATA_PATH", BASE.parent / "medquad.csv"))
 INDEX = BASE / "index"
 
-EMBED_MODEL = os.getenv("EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
 TOP_K = int(os.getenv("TOP_K", "5"))
 MIN_SCORE = float(os.getenv("MIN_SCORE", "0.50"))
 MAX_CONTEXT = int(os.getenv("MAX_CONTEXT_CHARS", "1200"))
@@ -41,40 +35,51 @@ def _trim(text: str) -> str:
     return text[: cut + 1] if cut > 0 else text[:MAX_CONTEXT]
 
 
+def _prepare_corpus() -> pd.DataFrame:
+    """Baca + bersihkan + dedup."""
+    df = pd.read_csv(DATA).dropna(subset=["question", "answer"])
+    df["answer"] = df["answer"].str.replace(r"\s+", " ", regex=True).str.strip()
+    df = df[df["answer"].str.len() >= 20]
+    df = (df.assign(n=df["answer"].str.len())
+            .sort_values("n", ascending=False)
+            .drop_duplicates("question").drop(columns="n")
+            .reset_index(drop=True))
+
+    df["focus_area"] = df["focus_area"].fillna("")
+    df["text"] = (df["focus_area"] + " - " + df["question"]).str.strip(" -")
+    df["snippet"] = df["answer"].map(_trim)
+    return df
+
+
 def build(force: bool = False) -> None:
     if not force and (INDEX / "emb.npy").exists():
         print("Index sudah ada. Pakai --build untuk membangun ulang.")
         return
 
-    df = pd.read_csv(DATA).dropna(subset=["question", "answer"])
-    df["answer"] = df["answer"].str.replace(r"\s+", " ", regex=True).str.strip()
-    df = df[df["answer"].str.len() >= 20]
-    # Dedup: untuk setiap pertanyaan, simpan jawaban terpanjang.
-    df = (df.assign(n=df["answer"].str.len())
-            .sort_values("n", ascending=False)
-            .drop_duplicates("question").drop(columns="n"))
-
-    df["focus_area"] = df["focus_area"].fillna("")
-    # Yang di-embed: topik + pertanyaan (bukan jawaban yang panjang).
-    df["text"] = (df["focus_area"] + " - " + df["question"]).str.strip(" -")
-    df["snippet"] = df["answer"].map(_trim)
-
     from sentence_transformers import SentenceTransformer
 
+    df = _prepare_corpus()
     print(f"Embedding {len(df):,} dokumen ...")
-    emb = SentenceTransformer(EMBED_MODEL).encode(
+
+    model = SentenceTransformer(EMBED_MODEL)
+    emb = model.encode(
         df["text"].tolist(),
         batch_size=64,
         normalize_embeddings=True,  # panjang vektor = 1 -> dot product = cosine
         show_progress_bar=True,
     ).astype("float32")
 
-    INDEX.mkdir(exist_ok=True)
+    INDEX.mkdir(parents=True, exist_ok=True)
     np.save(INDEX / "emb.npy", emb)
     df[["question", "answer", "snippet", "focus_area", "source"]].to_parquet(
         INDEX / "docs.parquet"
     )
-    print(f"Selesai: {len(df):,} dokumen, matriks {emb.shape}")
+    (INDEX / "meta.json").write_text(json.dumps({
+        "embed_model": EMBED_MODEL,
+        "dim": int(emb.shape[1]),
+        "num_docs": int(emb.shape[0]),
+    }, indent=2))
+    print(f"Selesai: {emb.shape[0]:,} dokumen, dimensi {emb.shape[1]}")
 
 
 # ---------------------------------------------------------------------------
@@ -82,10 +87,11 @@ def build(force: bool = False) -> None:
 # ---------------------------------------------------------------------------
 @lru_cache(maxsize=1)
 def _load():
-    """Muat index sekali per proses (bukan tiap pertanyaan)."""
+    """Muat index + metadata sekali per proses."""
     emb = np.load(INDEX / "emb.npy")
     docs = pd.read_parquet(INDEX / "docs.parquet").to_dict("records")
-    return emb, docs
+    meta = json.loads((INDEX / "meta.json").read_text())
+    return emb, docs, meta
 
 
 @lru_cache(maxsize=1)
@@ -108,7 +114,7 @@ def _words(text: str) -> set[str]:
 
 def search(query: str, k: int = TOP_K) -> list[dict]:
     """Ambil k dokumen paling relevan: 0,8 * cosine + 0,2 * kemiripan kata."""
-    emb, docs = _load()
+    emb, docs, _ = _load()
     vec = _embedder().encode([query], normalize_embeddings=True)[0]
     cosine = emb @ vec  # satu operasi untuk SEMUA dokumen
 
@@ -119,13 +125,59 @@ def search(query: str, k: int = TOP_K) -> list[dict]:
         kw = len(q & _words(f"{row['focus_area']} {row['question']}")) / len(q) if q else 0.0
         score = 0.8 * float(cosine[i]) + 0.2 * kw
         if score >= MIN_SCORE:
-            hits.append({**row, "score": round(score, 3), "cosine": round(float(cosine[i]), 3)})
+            hits.append({**row, "score": round(score, 3)})
 
     return sorted(hits, key=lambda h: h["score"], reverse=True)[:k]
 
 
 # ---------------------------------------------------------------------------
-# 3. JAWABAN
+# 3. PERTANYAAN TENTANG ISI DATASET
+# ---------------------------------------------------------------------------
+# Pertanyaan seperti "penyakit apa saja yang ada di dataset?" tidak bisa
+# dijawab retrieval, karena retrieval mencari kemiripan kalimat, bukan
+# menghitung daftar. Jadi dideteksi lebih dulu lalu dijawab langsung.
+_LIST_INTENT = re.compile(
+    r"(\bdaftar\b|\blist\b"
+    r"|penyakit\s+(apa\s+(saja|aja)|apa)"
+    r"|apa\s+(saja|aja)\s+(penyakit|topik|kondisi)"
+    r"|topik\s+(apa|yang)"
+    r"|dataset\s+(ini\s+)?(isi|berisi|ada|memuat)"
+    r"|berapa\s+(banyak|jumlah)\s+(penyakit|topik|dokumen|data)"
+    r"|how\s+many\s+(diseases|topics|documents)"
+    r"|what\s+(diseases|topics))",
+    re.I,
+)
+
+
+def is_dataset_query(question: str) -> bool:
+    return bool(_LIST_INTENT.search(question))
+
+
+def dataset_summary(top: int = 40) -> str:
+    """Daftar topik yang tersedia, diurutkan dari yang paling banyak Q&A-nya."""
+    _, docs, meta = _load()
+    topik = pd.Series([d["focus_area"] for d in docs if d["focus_area"]])
+    jumlah = topik.value_counts()
+    sumber = len({d["source"] for d in docs})
+
+    daftar = "\n".join(
+        f"{i}. **{nama}** ({n} pertanyaan)"
+        for i, (nama, n) in enumerate(jumlah.head(top).items(), 1)
+    )
+    return (
+        f"**Isi dataset MedQuAD**\n\n"
+        f"- {meta['num_docs']:,} pasangan tanya-jawab\n"
+        f"- {len(jumlah):,} topik penyakit/kondisi unik\n"
+        f"- {sumber} sumber NIH\n\n"
+        f"**{min(top, len(jumlah))} topik dengan pertanyaan terbanyak:**\n\n"
+        f"{daftar}\n\n"
+        f"Daftar lengkapnya {len(jumlah):,} topik — terlalu panjang untuk ditampilkan. "
+        "Sebut saja nama penyakitnya (misalnya *asma*, *lupus*, *glaukoma*) untuk mencari jawabannya."
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. JAWABAN
 # ---------------------------------------------------------------------------
 SYSTEM = (
     "Jawab HANYA berdasarkan KONTEKS yang diberikan. Kalau konteks tidak memuat "
@@ -135,9 +187,67 @@ SYSTEM = (
     "sarankan konsultasi ke tenaga medis. Jawab ringkas dan terstruktur."
 )
 
+SYSTEM_TANPA_RAG = (
+    "Anda asisten kesehatan. Jawab dari pengetahuan umum Anda sendiri, tanpa "
+    "dokumen rujukan. Jawab dalam bahasa pertanyaan. Jangan memberi diagnosis "
+    "atau dosis; sarankan konsultasi ke tenaga medis. Jawab ringkas."
+)
+
+
+def build_context(hits: list[dict]) -> str:
+    """Susun dokumen menjadi blok konteks bernomor untuk prompt."""
+    return "\n\n".join(
+        f"[{i}] {h['focus_area']} ({h['source']}): {h['snippet']}"
+        for i, h in enumerate(hits, 1)
+    )
+
+
+def relevansi_konteks(answer: str, hits: list[dict]) -> float:
+    """
+    Kemiripan makna jawaban vs konteks (0..1).
+
+    Memakai embedding multilingual, jadi jawaban Bahasa Indonesia tetap bisa
+    dibandingkan dengan konteks Bahasa Inggris. Ini proksi, bukan bukti bebas
+    halusinasi: angka tinggi berarti jawaban masih membahas konteks yang sama.
+    """
+    if not answer or not hits:
+        return 0.0
+    vec = _embedder().encode([answer, build_context(hits)], normalize_embeddings=True)
+    return round(float(vec[0] @ vec[1]), 3)
+
+
+def generate(question: str, hits: list[dict] | None, model: str | None = None) -> str:
+    """
+    Minta LLM menjawab.
+
+    hits=None  -> tanpa konteks (baseline "pretrained", mengandalkan pengetahuan
+                  bawaan model). Dipakai untuk membuktikan nilai RAG.
+    hits=[...] -> RAG: jawaban dibatasi pada dokumen hasil retrieval.
+    """
+    from openai import OpenAI
+
+    client = OpenAI(base_url=LLM_BASE, api_key=os.environ["OPENAI_API_KEY"])
+    if hits:
+        system, user = SYSTEM, f"KONTEKS:\n{build_context(hits)}\n\nPERTANYAAN:\n{question}"
+    else:
+        system, user = SYSTEM_TANPA_RAG, question
+
+    resp = client.chat.completions.create(
+        model=model or LLM_MODEL,
+        temperature=0.2,
+        max_tokens=700,
+        messages=[{"role": "system", "content": system},
+                  {"role": "user", "content": user}],
+    )
+    return (resp.choices[0].message.content or "").strip()
+
 
 def ask(question: str, k: int = TOP_K, use_llm: bool = True) -> tuple[str, list[dict]]:
     """Kembalikan (teks jawaban, daftar sumber)."""
+    # Pertanyaan tentang isi dataset dijawab langsung, tanpa retrieval/LLM.
+    if is_dataset_query(question):
+        return dataset_summary(), []
+
     hits = search(question, k)
     if not hits:
         return (
@@ -150,35 +260,15 @@ def ask(question: str, k: int = TOP_K, use_llm: bool = True) -> tuple[str, list[
         top = hits[0]
         return f"**{top['focus_area']}** ({top['source']})\n\n{top['answer']}", hits
 
-    context = "\n\n".join(
-        f"[{i}] {h['focus_area']} ({h['source']}): {h['snippet']}"
-        for i, h in enumerate(hits, 1)
-    )
-
-    from openai import OpenAI
-
-    client = OpenAI(base_url=LLM_BASE, api_key=os.environ["OPENAI_API_KEY"])
-    resp = client.chat.completions.create(
-        model=LLM_MODEL,
-        temperature=0.2,
-        max_tokens=700,
-        messages=[
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"KONTEKS:\n{context}\n\nPERTANYAAN:\n{question}"},
-        ],
-    )
-    return resp.choices[0].message.content, hits
+    return generate(question, hits), hits
 
 
 if __name__ == "__main__":
     import sys
 
     if "--build" in sys.argv:
-        build(force=True)
+        build(force="--force" in sys.argv)
     else:
-        q = " ".join(sys.argv[1:]) or "apa penyebab glaukoma?"
-        text, sources = ask(q)
-        print(f"\nPertanyaan: {q}\n")
-        for s in sources:
-            print(f"  [{s['score']:.3f}] {s['focus_area']} — {s['question'][:60]}")
-        print("\n" + text)
+        q = " ".join(a for a in sys.argv[1:] if not a.startswith("--")) or "apa penyebab glaukoma?"
+        text, _ = ask(q)
+        print(f"\nPertanyaan: {q}\n\n{text}")
