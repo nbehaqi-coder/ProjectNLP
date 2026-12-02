@@ -29,7 +29,6 @@ import argparse
 import csv
 import sys
 import time
-
 import rag
 
 DEFAULT_MODELS = ["deepseek-v4-1-flash", "glm-5-3-flash", "solar-mini4:free"]

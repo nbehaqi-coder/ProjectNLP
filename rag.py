@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")
 
-DATA = Path(os.getenv("MEDQUAD_DATA_PATH", BASE.parent / "medquad.csv"))
+DATA = Path(os.getenv("MEDQUAD_DATA_PATH", BASE / "medquad.csv"))
 INDEX = BASE / "index"
 
 EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
