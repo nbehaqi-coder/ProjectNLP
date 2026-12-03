@@ -1,3 +1,4 @@
 .env
-index/
 __pycache__/
+PAPER_MedQuAD_RAG.*
+paper_assets/

@@ -1,6 +1,17 @@
+import os
 import time
 import pandas as pd
 import streamlit as st
+
+# Sinkronkan Streamlit Cloud secrets ke environment sebelum modul rag dimuat.
+if st.runtime.exists():
+    try:
+        for _k, _v in st.secrets.items():
+            if isinstance(_v, (str, int, float, bool)):
+                os.environ.setdefault(_k, str(_v))
+    except Exception:
+        pass
+
 import rag
 from rag import (LLM_MODEL, TOP_K, ask, dataset_summary, generate,
                  is_dataset_query, relevansi_konteks, search)
@@ -77,7 +88,7 @@ if halaman == "💬 Chat":
         with st.chat_message("assistant"):
             try:
                 with st.spinner("Mencari konteks..."):
-                    teks, _ = ask(q, k, use_llm=not ekstraktif)
+                    teks, _ = ask(q, k, use_llm=not ekstraktif, model=model_chat)
             except Exception as exc:
                 teks = f"⚠️ `{type(exc).__name__}: {exc}`"
             st.markdown(teks)

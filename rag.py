@@ -88,6 +88,8 @@ def build(force: bool = False) -> None:
 @lru_cache(maxsize=1)
 def _load():
     """Muat index + metadata sekali per proses."""
+    if not (INDEX / "emb.npy").exists():
+        build()
     emb = np.load(INDEX / "emb.npy")
     docs = pd.read_parquet(INDEX / "docs.parquet").to_dict("records")
     meta = json.loads((INDEX / "meta.json").read_text())
@@ -242,7 +244,12 @@ def generate(question: str, hits: list[dict] | None, model: str | None = None) -
     return (resp.choices[0].message.content or "").strip()
 
 
-def ask(question: str, k: int = TOP_K, use_llm: bool = True) -> tuple[str, list[dict]]:
+def ask(
+    question: str,
+    k: int = TOP_K,
+    use_llm: bool = True,
+    model: str | None = None,
+) -> tuple[str, list[dict]]:
     """Kembalikan (teks jawaban, daftar sumber)."""
     # Pertanyaan tentang isi dataset dijawab langsung, tanpa retrieval/LLM.
     if is_dataset_query(question):
@@ -260,7 +267,7 @@ def ask(question: str, k: int = TOP_K, use_llm: bool = True) -> tuple[str, list[
         top = hits[0]
         return f"**{top['focus_area']}** ({top['source']})\n\n{top['answer']}", hits
 
-    return generate(question, hits), hits
+    return generate(question, hits, model=model), hits
 
 
 if __name__ == "__main__":
